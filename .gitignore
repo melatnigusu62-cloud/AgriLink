@@ -1,0 +1,11 @@
+target/
+node_modules/
+dist/
+.env
+agri-frontend/.env
+storage/
+logs/
+*.log
+.idea/
+*.iml
+.DS_Store

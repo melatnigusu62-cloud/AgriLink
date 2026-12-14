@@ -1,0 +1,346 @@
+package com.agrilink.backend.api;
+
+import com.agrilink.backend.application.service.OrderService;
+import com.agrilink.common.dto.AuthDtos.LoginRequest;
+import com.agrilink.common.dto.AuthDtos.RegisterRequest;
+import com.agrilink.common.dto.CategoryDtos.CategoryRequest;
+import com.agrilink.common.dto.OrderDtos.OrderItemRequest;
+import com.agrilink.common.dto.OrderDtos.PlaceOrderRequest;
+import com.agrilink.common.dto.OrderDtos.TransitionOrderRequest;
+import com.agrilink.common.dto.ProductDtos.ProductRequest;
+import com.agrilink.common.enums.*;
+import com.agrilink.domain.model.Category;
+import com.agrilink.domain.model.Product;
+import com.agrilink.domain.model.User;
+import com.agrilink.domain.port.CategoryRepositoryPort;
+import com.agrilink.domain.port.NotificationRepositoryPort;
+import com.agrilink.domain.port.ProductRepositoryPort;
+import com.agrilink.domain.port.UserRepositoryPort;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import static org.hamcrest.Matchers.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+class AgriLinkApiIntegrationTest {
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper mapper;
+    @Autowired UserRepositoryPort userRepo;
+    @Autowired CategoryRepositoryPort categoryRepo;
+    @Autowired ProductRepositoryPort productRepo;
+    @Autowired NotificationRepositoryPort notifRepo;
+    @Autowired PasswordEncoder passwordEncoder;
+    @Autowired OrderService orderService;
+
+    private String adminToken;
+    private UUID adminId;
+
+    @BeforeEach
+    void ensureAdmin() throws Exception {
+        String email = "admin-test@agrilink.local";
+        if (!userRepo.existsByEmail(email)) {
+            User admin = userRepo.save(new User(
+                    UUID.randomUUID(), email, passwordEncoder.encode("AdminPass123!"),
+                    "Test Admin", "+251911223344", Role.ADMIN, UserStatus.ACTIVE, Instant.now(), null
+            ));
+            adminId = admin.id();
+        } else {
+            adminId = userRepo.findByEmail(email).orElseThrow().id();
+        }
+        adminToken = login(email, "AdminPass123!");
+    }
+
+    @Test
+    void fullEndToEndWorkflowSecurityValidationFileAndNotifications() throws Exception {
+        String suffix = UUID.randomUUID().toString().substring(0, 6);
+        String sellerEmail = "seller-" + suffix + "@agrilink.local";
+        String buyerEmail = "buyer-" + suffix + "@agrilink.local";
+
+        // Register seller & buyer
+        String sellerAuthJson = mvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new RegisterRequest(
+                                "Seller One", sellerEmail, "+251911000111", "Pass1234!",
+                                Role.SELLER, "Awi Agro", "Injibara", "Grains"
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        JsonNode sellerAuth = mapper.readTree(sellerAuthJson);
+        String sellerToken = sellerAuth.get("token").asText();
+        UUID sellerId = UUID.fromString(sellerAuth.get("user").get("id").asText());
+
+        String buyerAuthJson = mvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new RegisterRequest(
+                                "Buyer One", buyerEmail, "+251911000222", "Pass1234!",
+                                Role.BUYER, null, null, null
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        String buyerToken = mapper.readTree(buyerAuthJson).get("token").asText();
+
+        // Invalid login returns 401 without disclosure
+        mvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new LoginRequest(buyerEmail, "wrong-pw"))))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("UNAUTHENTICATED"));
+
+        // Duplicate registration returns 409
+        mvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new RegisterRequest(
+                                "Dup", buyerEmail, "+251911000333", "Pass1234!",
+                                Role.BUYER, null, null, null
+                        ))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("DUPLICATE_EMAIL"));
+
+        // Buyer calling admin endpoint returns 403
+        mvc.perform(get("/api/admin/users").header("Authorization", "Bearer " + buyerToken))
+                .andExpect(status().isForbidden());
+
+        // Admin creates category
+        String catJson = mvc.perform(post("/api/admin/categories")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new CategoryRequest("Cereals-" + suffix, "Grains", true))))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        UUID categoryId = UUID.fromString(mapper.readTree(catJson).get("id").asText());
+
+        // Product price validation (0 -> 400)
+        mvc.perform(post("/api/products")
+                        .header("Authorization", "Bearer " + sellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new ProductRequest(
+                                categoryId, "Bad Teff", "Desc", BigDecimal.ZERO, new BigDecimal("10"),
+                                Unit.KG, "Injibara", 2
+                        ))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors[0].field").value("price"));
+
+        // Seller creates valid product
+        String prodJson = mvc.perform(post("/api/products")
+                        .header("Authorization", "Bearer " + sellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new ProductRequest(
+                                categoryId, "White Teff " + suffix, "Highland grain",
+                                new BigDecimal("120.00"), new BigDecimal("25"),
+                                Unit.KG, "Injibara", 5
+                        ))))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        UUID productId = UUID.fromString(mapper.readTree(prodJson).get("id").asText());
+
+        // Category in use cannot be deleted -> 409
+        mvc.perform(delete("/api/admin/categories/" + categoryId)
+                        .header("Authorization", "Bearer " + adminToken))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CATEGORY_IN_USE"));
+
+        // Combined search & empty search
+        mvc.perform(get("/api/products")
+                        .header("Authorization", "Bearer " + buyerToken)
+                        .param("keyword", "Teff")
+                        .param("categoryId", categoryId.toString())
+                        .param("minPrice", "100")
+                        .param("maxPrice", "150")
+                        .param("location", "Injibara"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].id").value(productId.toString()));
+
+        // Unsupported image type -> 415
+        MockMultipartFile gifFile = new MockMultipartFile("file", "bad.gif", "image/gif", new byte[]{1, 2, 3});
+        mvc.perform(multipart("/api/products/" + productId + "/images")
+                        .file(gifFile)
+                        .header("Authorization", "Bearer " + sellerToken))
+                .andExpect(status().isUnsupportedMediaType());
+
+        // Valid PNG image upload & authenticated retrieval
+        MockMultipartFile pngFile = new MockMultipartFile("file", "teff.png", "image/png", new byte[]{1, 2, 3, 4});
+        String imgResp = mvc.perform(multipart("/api/products/" + productId + "/images")
+                        .file(pngFile)
+                        .header("Authorization", "Bearer " + sellerToken))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        UUID imageId = UUID.fromString(mapper.readTree(imgResp).get("id").asText());
+
+        mvc.perform(get("/api/images/" + imageId).header("Authorization", "Bearer " + buyerToken))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType("image/png"));
+
+        // CSV all-or-nothing import failure
+        String badCsv = "name,category,description,price,quantity,unit,location\n" +
+                "Good Wheat,Cereals-" + suffix + ",Clean,90.00,10,KG,Injibara\n" +
+                "Bad Wheat,Cereals-" + suffix + ",Bad,-5.00,10,KG,Injibara\n";
+        MockMultipartFile badCsvFile = new MockMultipartFile("file", "bad.csv", "text/csv", badCsv.getBytes(StandardCharsets.UTF_8));
+        mvc.perform(multipart("/api/products/import")
+                        .file(badCsvFile)
+                        .header("Authorization", "Bearer " + sellerToken))
+                .andExpect(status().isBadRequest());
+
+        // Order rollback on insufficient stock creates zero notifications
+        long beforeFailNotif = notifRepo.countUnread(sellerId);
+        mvc.perform(post("/api/orders")
+                        .header("Authorization", "Bearer " + buyerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new PlaceOrderRequest(
+                                sellerId, List.of(new OrderItemRequest(productId, new BigDecimal("50"))), null, "fail-1"
+                        ))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INSUFFICIENT_STOCK"));
+        assertEquals(beforeFailNotif, notifRepo.countUnread(sellerId));
+
+        // Successful order creates post-commit notification
+        String orderJson = mvc.perform(post("/api/orders")
+                        .header("Authorization", "Bearer " + buyerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new PlaceOrderRequest(
+                                sellerId, List.of(new OrderItemRequest(productId, new BigDecimal("5"))),
+                                "Deliver morning", "ok-1"
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.totalAmount").value(600.0))
+                .andReturn().getResponse().getContentAsString();
+        UUID orderId = UUID.fromString(mapper.readTree(orderJson).get("id").asText());
+        long deadline = System.currentTimeMillis() + 3000;
+        while (notifRepo.countUnread(sellerId) <= beforeFailNotif && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        assertTrue(notifRepo.countUnread(sellerId) > beforeFailNotif);
+
+        // Duplicate submission token rejected
+        mvc.perform(post("/api/orders")
+                        .header("Authorization", "Bearer " + buyerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new PlaceOrderRequest(
+                                sellerId, List.of(new OrderItemRequest(productId, new BigDecimal("1"))),
+                                null, "ok-1"
+                        ))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("DUPLICATE_SUBMISSION"));
+
+        // Seller accepts then completes order
+        mvc.perform(patch("/api/orders/" + orderId + "/status")
+                        .header("Authorization", "Bearer " + sellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new TransitionOrderRequest(OrderStatus.ACCEPTED, "Ready"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACCEPTED"));
+
+        mvc.perform(patch("/api/orders/" + orderId + "/status")
+                        .header("Authorization", "Bearer " + sellerToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new TransitionOrderRequest(OrderStatus.COMPLETED, "Picked up"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+
+        // History has 3 ordered entries
+        mvc.perform(get("/api/orders/" + orderId + "/history").header("Authorization", "Bearer " + buyerToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(3)));
+
+        // Sales report and UTF-8 BOM CSV export
+        MvcResult csvRes = mvc.perform(get("/api/reports/sales/export")
+                        .header("Authorization", "Bearer " + sellerToken))
+                .andExpect(status().isOk())
+                .andReturn();
+        String csvBody = csvRes.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertTrue(csvBody.startsWith("\uFEFFgroup_key,group_label,total_revenue_etb"));
+        assertTrue(csvBody.contains("600.00"));
+    }
+
+    @Test
+    void concurrentLastUnitsNeverOversell() throws Exception {
+        String sfx = UUID.randomUUID().toString().substring(0, 6);
+        User seller = userRepo.save(new User(
+                UUID.randomUUID(), "conc-seller-" + sfx + "@agrilink.local",
+                passwordEncoder.encode("Pass1234!"), "Conc Seller", "+2519000001",
+                Role.SELLER, UserStatus.ACTIVE, Instant.now(), null
+        ));
+        User buyer = userRepo.save(new User(
+                UUID.randomUUID(), "conc-buyer-" + sfx + "@agrilink.local",
+                passwordEncoder.encode("Pass1234!"), "Conc Buyer", "+2519000002",
+                Role.BUYER, UserStatus.ACTIVE, Instant.now(), null
+        ));
+        Category cat = categoryRepo.save(new Category(UUID.randomUUID(), "ConcCat-" + sfx, "Desc", true));
+        Product prod = productRepo.save(new Product(
+                UUID.randomUUID(), seller.id(), seller.fullName(), seller.phone(),
+                "Conc Agro", "Injibara", cat.id(), cat.name(), "Concurrent Maize", "Desc",
+                new BigDecimal("50.00"), new BigDecimal("50.000"), Unit.KG, "Injibara",
+                ProductStatus.ACTIVE, 5, 0L, Instant.now(), List.of()
+        ));
+
+        int threads = 100;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(threads);
+        AtomicInteger successes = new AtomicInteger();
+        AtomicInteger conflicts = new AtomicInteger();
+
+        for (int i = 0; i < threads; i++) {
+            final int idx = i;
+            pool.submit(() -> {
+                ready.countDown();
+                try {
+                    start.await();
+                    orderService.placeOrder(buyer.id(), new PlaceOrderRequest(
+                            seller.id(),
+                            List.of(new OrderItemRequest(prod.id(), BigDecimal.ONE)),
+                            null,
+                            "conc-" + sfx + "-" + idx
+                    ));
+                    successes.incrementAndGet();
+                } catch (Exception ex) {
+                    conflicts.incrementAndGet();
+                } finally {
+                    done.countDown();
+                }
+            });
+        }
+
+        assertTrue(ready.await(10, TimeUnit.SECONDS));
+        start.countDown();
+        assertTrue(done.await(30, TimeUnit.SECONDS));
+        pool.shutdown();
+
+        assertEquals(50, successes.get(), "Exactly 50 orders should succeed for 50 units of stock");
+        assertEquals(50, conflicts.get(), "Remaining 50 concurrent orders must conflict");
+        Product reloaded = productRepo.findById(prod.id()).orElseThrow();
+        assertEquals(0, reloaded.quantity().compareTo(BigDecimal.ZERO), "Final stock must be exactly zero");
+    }
+
+    private String login(String email, String password) throws Exception {
+        String body = mvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mapper.writeValueAsString(new LoginRequest(email, password))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return mapper.readTree(body).get("token").asText();
+    }
+}
